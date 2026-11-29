@@ -13,7 +13,8 @@ foreach (var (secretFile, configKey) in new[]
     ("/run/secrets/canary_inbound_token", "Orchestrator:CanaryInboundToken"),
     ("/run/secrets/resend_api_key",       "Orchestrator:ResendApiKey"),
     ("/run/secrets/hub_password",         "Orchestrator:HubPassword"),
-    ("/run/secrets/cf_api_token",         "Mail:CfApiToken")
+    ("/run/secrets/cf_api_token",         "Mail:CfApiToken"),
+    ("/run/secrets/docs_github_token",    "Docs:Token")
 })
 {
     if (File.Exists(secretFile))
@@ -91,6 +92,27 @@ if (canaryOnly)
 builder.Services.Configure<SmsRelayOptions>(builder.Configuration.GetSection("Sms"));
 if (canaryOnly)
     builder.Services.AddHostedService<SmsRelay>();
+
+// ── published docs (guide/25-plans.md) ────────────────────────
+// Saving a plan or a rental price rewrites the price table between the
+// plans:begin / plans:end markers in liorg/scenariobot-docs, so the published
+// chapter cannot drift from the plans table. Fire-and-forget: it can never fail
+// an admin save.
+//
+// No token = off, logged once. That is the right state for staging: a staging
+// box must not commit to the public docs repo. Docs__Enabled=false also turns
+// it off with the token in place.
+var docsOpt = new GuideDocSync.Options
+{
+    Enabled = !string.IsNullOrWhiteSpace(builder.Configuration["Docs:Token"])
+              && builder.Configuration.GetValue("Docs:Enabled", true),
+    Repo    = builder.Configuration["Docs:Repo"]   ?? "liorg/scenariobot-docs",
+    Path    = builder.Configuration["Docs:Path"]   ?? "guide/25-plans.md",
+    Branch  = builder.Configuration["Docs:Branch"] ?? "main",
+    Token   = builder.Configuration["Docs:Token"]  ?? "",
+};
+builder.Services.AddSingleton(docsOpt);
+builder.Services.AddHttpClient<GuideDocSync>(c => c.Timeout = TimeSpan.FromSeconds(20));
 
 builder.Services.AddControllers();
 

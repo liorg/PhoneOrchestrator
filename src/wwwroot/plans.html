@@ -65,12 +65,16 @@
 <main class="view" id="view-plans">
   <div class="view__head">
     <h2>תוכניות</h2>
-    <button class="back" id="addPlan">+ תוכנית חדשה</button>
+    <div class="row">
+      <button class="back" id="syncDocs" title="כתיבת טבלת המחירים ל-guide/25-plans.md ב-GitHub">↻ רענון המחירון המפורסם</button>
+      <button class="back" id="addPlan">+ תוכנית חדשה</button>
+    </div>
   </div>
   <p class="help">
     שדה מגבלה ריק = ללא הגבלה. מחיר ריק = מחיר מותאם (Enterprise, כפתור "צור קשר").
     שינוי כאן משפיע מיד על האפליקציה, על דף הנחיתה ועל המכסות. "לקוחות" = משתמשים שנבחרה להם תוכנית במפורש.
     ברירת המחדל למשתמש חדש נקבעת ב-<code>plans.default_plan</code> בדף ההגדרות.
+    כל שמירה מרעננת גם את טבלת המחירים המפורסמת ב-<code>guide/25-plans.md</code>; הכפתור כאן מריץ את הרענון ידנית.
   </p>
   <div id="plans"><p class="empty">טוען…</p></div>
 

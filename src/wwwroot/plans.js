@@ -96,4 +96,22 @@ async function load() {
 const reloadHistory = historyPanel('plan', 'history', 'histPager');
 
 $('addPlan').onclick = () => render(true);
+
+/* The published price table is refreshed on every save; this is for when GitHub
+   was down at the time and the table stayed behind. */
+$('syncDocs').onclick = async (e) => {
+  const b = e.currentTarget;
+  b.disabled = true;
+  try {
+    // { ok: false } = reached GitHub and gave up (no token, markers gone, 409)
+    const r = await api('POST', '/api/admin/docs/plans/sync');
+    if (r && r.ok === false) fail('רענון המחירון נכשל — ראה לוג השרת');
+    else note('המחירון המפורסם עודכן');
+  } catch (err) {
+    if (err.message !== 'unauthenticated') fail('רענון המחירון נכשל: ' + err.message);
+  } finally {
+    b.disabled = false;
+  }
+};
+
 load();

@@ -6,21 +6,26 @@ namespace PhoneOrchestrator.Controllers;
 
 /// <summary>
 /// Back office under /api/admin (behind AuthMiddleware, like /api/canary):
-/// plans, customers + debts, bot_config. Every read and write is one RPC
-/// (sql/22_admin.sql) — paging, totals and validation live in the DB.
+/// plans, customers + debts, rentals, opt-outs, bot_config. Every read and write
+/// is one RPC (sql/22_admin.sql) — paging, totals and validation live in the DB.
 /// Writes are logged at Warning, the same way canary control changes are.
-/// Pages: plans.html, customers.html, config.html.
+/// Pages: plans.html, customers.html, unwanted.html, rentals.html, config.html.
+///
+/// Saving a plan or a rental price also refreshes the published price table in
+/// guide/25-plans.md (GuideDocSync) — fire and forget, never blocking the save.
 /// </summary>
 [ApiController]
 public sealed class AdminController : ControllerBase
 {
     private readonly SupabaseRpc _rpc;
+    private readonly GuideDocSync _docs;
     private readonly ILogger<AdminController> _log;
 
-    public AdminController(SupabaseRpc rpc, ILogger<AdminController> log)
+    public AdminController(SupabaseRpc rpc, GuideDocSync docs, ILogger<AdminController> log)
     {
-        _rpc = rpc;
-        _log = log;
+        _rpc  = rpc;
+        _docs = docs;
+        _log  = log;
     }
 
     /// <summary>Who made the change, for catalog_history / user_plan_history: the caller's IP
@@ -57,7 +62,11 @@ public sealed class AdminController : ControllerBase
         var node = System.Text.Json.Nodes.JsonNode.Parse(body.GetRawText())!.AsObject();
         node["id"] = id;
         _log.LogWarning("[ADMIN] plan saved: {Plan}", node.ToJsonString());
-        return await Rpc("rpc_admin_plan_save", new { p = node, p_actor = Actor }, ct);
+        var res = await Rpc("rpc_admin_plan_save", new { p = node, p_actor = Actor }, ct);
+
+        // only after the catalogue actually changed, and only ever best-effort
+        if (res is ContentResult) _docs.QueueSync($"plan {id}");
+        return res;
     }
 
     // ═══════════════════════════════════════════════ customers & debts ══
@@ -111,7 +120,10 @@ public sealed class AdminController : ControllerBase
         var node = System.Text.Json.Nodes.JsonNode.Parse(body.GetRawText())!.AsObject();
         node["hours"] = hours;
         _log.LogWarning("[ADMIN] rent option saved: {Opt}", node.ToJsonString());
-        return await Rpc("rpc_admin_rent_option_save", new { p = node, p_actor = Actor }, ct);
+        var res = await Rpc("rpc_admin_rent_option_save", new { p = node, p_actor = Actor }, ct);
+
+        if (res is ContentResult) _docs.QueueSync($"rent {hours}h");
+        return res;
     }
 
     /// <summary>status: active | ended | (empty) = all. q: phone number or customer email.</summary>
@@ -138,6 +150,17 @@ public sealed class AdminController : ControllerBase
     {
         _log.LogWarning("[ADMIN] opt-out revoked: {Number} by {Actor}", body.Number, Actor);
         return await Rpc("rpc_admin_optout_revoke", new { p_number = body.Number, p_actor = Actor }, ct);
+    }
+
+    // ══════════════════════════════════════════════════ published docs ══
+
+    /// <summary>Rewrite guide/25-plans.md now, and report what happened — the button on
+    /// plans.html for when a GitHub outage left the published table behind.</summary>
+    [HttpPost("api/admin/docs/plans/sync")]
+    public async Task<IActionResult> SyncPlansDoc(CancellationToken ct)
+    {
+        var ok = await _docs.SyncAsync("manual", ct);
+        return Ok(new { ok });
     }
 
     // ═══════════════════════════════════════════════════ change history ══
