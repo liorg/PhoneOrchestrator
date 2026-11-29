@@ -9,6 +9,11 @@
 # exports IMAGE. Do not run `docker stack deploy` directly: IMAGE would be
 # unset and the deploy fails on an invalid reference.
 #
+# deploy.sh sources .env and deploy.env under `set -a`, so every variable in
+# them reaches the ${...} interpolation below. Everything added here has a
+# default, so .env needs nothing new - override only to change one (on a
+# staging stack: DOCS_ENABLED=false).
+#
 # No default on the image line, on purpose. A registry fallback would bake a
 # node address into the stack, and a :latest fallback would silently deploy a
 # stale image, because Swarm does not re-pull a tag it already resolved.
@@ -76,6 +81,23 @@ services:
       Orchestrator__ManagerWebhookSecret: ${MANAGER_WEBHOOK_SECRET:-}
       Orchestrator__AgentToken:           ${AGENT_TOKEN:-}
 
+      # ── published price table (guide/25-plans.md) ────────────────────
+      # Saving a plan or a rental price rewrites the table between the
+      # plans:begin / plans:end markers in the docs repo. Fire-and-forget:
+      # it can never fail an admin save, so GitHub being down only leaves
+      # the document stale.
+      #
+      # The token is a swarm secret, not an env var: it carries write access
+      # to the repo, and env vars show up in `docker service inspect`. See
+      # the secrets: blocks at the end of this file. No secret = the feature
+      # is off, logged once at startup. For a staging stack that is what you
+      # want - it must not commit to the public docs repo.
+      Docs__Repo:                        ${DOCS_REPO:-liorg/scenariobot-docs}
+      Docs__Path:                        ${DOCS_PATH:-guide/25-plans.md}
+      Docs__Branch:                      ${DOCS_BRANCH:-main}
+      # Off with the secret still attached. Unset or empty in .env means on.
+      Docs__Enabled:                     ${DOCS_ENABLED:-true}
+
     ports:
       - target: 8080
         published: 8090
@@ -84,6 +106,19 @@ services:
 
     networks:
       - orchestrator_net
+
+    # Long syntax, not `- docs_github_token_v1`. The short form would mount it
+    # at /run/secrets/docs_github_token_v1, and Program.cs reads the fixed
+    # path /run/secrets/docs_github_token - the service would log
+    # "[DOCS] no token" with the secret attached.
+    #
+    # Rotating: swarm secrets are immutable, so a new token is a new secret.
+    # Bump the version in BOTH places below and redeploy; target stays put, so
+    # the code never changes. ./set-docs-token.sh creates the next version and
+    # tells you its name.
+    secrets:
+      - source: docs_github_token_v1
+        target: docs_github_token
 
     deploy:
       replicas: 1
@@ -107,3 +142,10 @@ networks:
   orchestrator_net:
     driver: overlay
     attachable: true
+
+# external: true - created by hand (./set-docs-token.sh), never by the stack.
+# It must EXIST BEFORE the first deploy that references it, or the deploy
+# fails with "secret not found" and nothing is updated.
+secrets:
+  docs_github_token_v1:
+    external: true

@@ -17,7 +17,9 @@
 
 set -euo pipefail
 
-SERVICE="${SERVICE:-phoneorchestrator_app}"
+# Swarm prefixes the service with the stack name, so find it rather than
+# guess it: the stack calls the service "orchestrator".
+SERVICE="${SERVICE:-}"
 TARGET="docs_github_token"          # /run/secrets/<TARGET> — must match Program.cs
 REPO="${REPO:-liorg/scenariobot-docs}"
 PATH_IN_REPO="${PATH_IN_REPO:-guide/25-plans.md}"
@@ -123,10 +125,23 @@ next_secret_name() {
   printf '%s_v%s' "$TARGET" "$((n + 1))"
 }
 
+find_service() {
+  local hits
+  [ -n "$SERVICE" ] && return 0
+  hits="$(docker service ls --format '{{.Name}}' | grep -E '(^|_)orchestrator$' || true)"
+  case "$(printf '%s' "$hits" | grep -c .)" in
+    0) die "no service matching *_orchestrator. Pass --service <name>." ;;
+    1) SERVICE="$hits"; printf '· service: %s\n' "$SERVICE" >&2 ;;
+    *) printf 'More than one matches:\n%s\n' "$hits" >&2
+       die "pass --service <name>." ;;
+  esac
+}
+
 install_secret() {
   local name old
   command -v docker >/dev/null || die "docker not found — run this on the Swarm manager."
   docker node ls >/dev/null 2>&1 || die "not a Swarm manager."
+  find_service
 
   name="$(next_secret_name)"
   printf '%s' "$TOKEN" | docker secret create "$name" - >/dev/null \
@@ -144,6 +159,8 @@ install_secret() {
     || die "service update failed. The secret exists — attach it by hand."
   printf '✓ %s restarted with /run/secrets/%s\n' "$SERVICE" "$TARGET" >&2
   [ -n "$old" ] && printf '  previous: %s (still stored — remove once this works)\n' "$(echo $old)" >&2
+  printf '\n! This was a `service update`. The next `./deploy.sh` reverts it:\n' >&2
+  printf '  put  source: %s, target: %s  in docker-compose.yml, then ./deploy.sh\n' "$name" "$TARGET" >&2
   printf '\nVerify:  docker service logs %s --tail 50 | grep DOCS\n' "$SERVICE" >&2
   printf 'Expected after the next plan save:  [DOCS] guide/25-plans.md updated\n' >&2
   printf 'If it says "[DOCS] no token", the secret is not mounted.\n' >&2
