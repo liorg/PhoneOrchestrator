@@ -235,7 +235,10 @@ end $$;
 
 -- Wipes everything linked to the phone and the phone itself. Mailboxes are detached and kept.
 --   1. every public table with a phone_id column (uuid / text) and no FK to phones (logs, events …)
---   2. phones row → its FK children, recursively
+--   2. every FK child of phones, recursively (children first)
+--   steps 1–2 run twice: deleting rows can fire triggers that write new rows for the phone
+--   (contacts → contact_releases), and those must go before the phones row.
+--   3. phones.status = 'deleted', then the phones row
 create or replace function public._phone_delete_wipe(p_phone_id uuid)
 returns jsonb language plpgsql as $$
 declare
@@ -243,27 +246,44 @@ declare
     ids    text[]     := array[p_phone_id::text];
     counts jsonb      := '{}'::jsonb;
     t      record;
+    pass   int;
 begin
-    for t in
-        select c.oid::regclass as tbl
-        from pg_class c
-        join pg_namespace ns on ns.oid = c.relnamespace
-        join pg_attribute a  on a.attrelid = c.oid and a.attname = 'phone_id' and not a.attisdropped
-        where ns.nspname = 'public' and c.relkind in ('r', 'p')
-          and c.oid <> 'public.phones'::regclass
-          and c.oid <> all(skip)
-          and (format_type(a.atttypid, a.atttypmod) in ('uuid', 'text')
-               or format_type(a.atttypid, a.atttypmod) like 'character varying%')
-        order by 1
-    loop
-        -- tables with a real FK to phones are reached in step 2, in FK order
-        if exists (select 1 from pg_constraint fc
-                   join pg_attribute fa on fa.attrelid = fc.conrelid and fa.attnum = fc.conkey[1]
-                   where fc.contype = 'f' and fc.conrelid = t.tbl
-                     and fc.confrelid = 'public.phones'::regclass and fa.attname = 'phone_id') then
-            continue;
-        end if;
-        counts := public._pd_merge(counts, public._pd_delete(t.tbl, 'phone_id', ids, 0, array[]::regclass[], skip));
+    for pass in 1..2 loop
+        for t in
+            select c.oid::regclass as tbl
+            from pg_class c
+            join pg_namespace ns on ns.oid = c.relnamespace
+            join pg_attribute a  on a.attrelid = c.oid and a.attname = 'phone_id' and not a.attisdropped
+            where ns.nspname = 'public' and c.relkind in ('r', 'p')
+              and c.oid <> 'public.phones'::regclass
+              and c.oid <> all(skip)
+              and (format_type(a.atttypid, a.atttypmod) in ('uuid', 'text')
+                   or format_type(a.atttypid, a.atttypmod) like 'character varying%')
+              and not exists (select 1 from pg_constraint fc
+                              join pg_attribute fa on fa.attrelid = fc.conrelid and fa.attnum = fc.conkey[1]
+                              where fc.contype = 'f' and fc.conrelid = c.oid
+                                and fc.confrelid = 'public.phones'::regclass and fa.attname = 'phone_id')
+            order by 1
+        loop
+            counts := public._pd_merge(counts, public._pd_delete(t.tbl, 'phone_id', ids, 0, array[]::regclass[], skip));
+        end loop;
+
+        for t in
+            select c.conrelid::regclass as child, a.attname as ccol, c.confdeltype
+            from pg_constraint c
+            join pg_attribute a on a.attrelid = c.conrelid and a.attnum = c.conkey[1]
+            where c.contype = 'f' and c.confrelid = 'public.phones'::regclass
+              and array_length(c.conkey, 1) = 1
+              and c.conrelid <> 'public.phones'::regclass
+            order by 1, 2
+        loop
+            if t.child = any(skip) then
+                perform public._pd_detach(t.child, t.ccol, ids);
+            elsif t.confdeltype not in ('n', 'd') then
+                counts := public._pd_merge(counts,
+                    public._pd_delete(t.child, t.ccol, ids, 1, array['public.phones'::regclass], skip));
+            end if;
+        end loop;
     end loop;
 
     update public.phones set status = 'deleted' where id = p_phone_id;
