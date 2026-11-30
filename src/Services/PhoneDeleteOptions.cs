@@ -22,4 +22,6 @@ public sealed class PhoneDeleteOptions
     public int    ContainerBatch     { get; set; } = 5;
     /// <summary>Phones wiped per sweep (one RPC call each, so one statement timeout each).</summary>
     public int    DataBatch          { get; set; } = 5;
+    /// <summary>rpc_bot_cooldown_sweep every sweep: "Bot slot available" notifications.</summary>
+    public bool   BotCooldownSweep   { get; set; } = true;
 }

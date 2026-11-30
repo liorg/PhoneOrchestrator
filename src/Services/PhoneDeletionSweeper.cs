@@ -14,6 +14,10 @@ namespace PhoneOrchestrator.Services;
 ///      are done (the worker step is the provisioner's — job 2). Wipes every linked table except
 ///      mailboxes, then phones.status = deleted and the phone row is deleted.
 ///
+///   3. bot slots — rpc_bot_cooldown_sweep (sql/41_bot_release_notify.sql): releases whose
+///      plans.bot_cooldown_hours passed → "Bot slot available" notification, one per phone.
+///      PhoneDelete:BotCooldownSweep=false turns it off.
+///
 /// Failures are retried after bot_config phone.delete_retry_sec, up to phone.delete_max_attempts;
 /// then the row is failed and waits for the retry button on /deletions.html.
 /// Safe with more than one runner: the RPCs claim with FOR UPDATE SKIP LOCKED + a lease.
@@ -124,6 +128,27 @@ public sealed class PhoneDeletionSweeper : BackgroundService
             }
 
             if (!any) break;
+        }
+
+        // ── 3. bot slots that finished cooling down → notification ──────
+        if (_opt.BotCooldownSweep)
+        {
+            try
+            {
+                var bots = SupabaseRpc.Unwrap(await rpc.CallAsync("rpc_bot_cooldown_sweep", new { p_limit = 500 }, ct));
+                if (bots.ValueKind == JsonValueKind.Object && bots.TryGetProperty("sent", out var sent)
+                    && sent.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var b in sent.EnumerateArray())
+                        _log.LogInformation("[BOTS] slot available phone={Phone} user={User} freed={Freed}",
+                            Str(b, "phone_id"), Str(b, "user_id"),
+                            b.TryGetProperty("freed", out var f) ? f.ToString() : "?");
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _log.LogError(ex, "[BOTS] rpc_bot_cooldown_sweep failed");
+            }
         }
     }
 
