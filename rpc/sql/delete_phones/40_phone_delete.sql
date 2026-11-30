@@ -73,12 +73,22 @@ create index if not exists phone_deletion_user_idx
 
 alter table public.phone_deletion enable row level security;   -- service role only
 
-insert into public.bot_config (key, value) values
-    ('phone.delete_grace_min',    '10'),
-    ('phone.delete_max_attempts', '10'),
-    ('phone.delete_retry_sec',    '60'),
-    ('phone.delete_keep_tables',  '')
+insert into public.bot_config (key, value, description) values
+    ('phone.delete_grace_min',    '10', 'Minutes from "delete phone" until deletion starts (cooldown). Meanwhile the phone is deleting: the customer can export scenarios or cancel, and it still counts in the plan''s phones quota until its row is deleted.'),
+    ('phone.delete_max_attempts', '10', 'Phone deletion: attempts per step (container / worker / data) before the deletion is marked failed (Orchestrator → מחיקות → retry).'),
+    ('phone.delete_retry_sec',    '60', 'Phone deletion: seconds before a failed step is tried again.'),
+    ('phone.delete_keep_tables',  '',   'Phone deletion: comma list of extra tables never wiped (mailboxes is always kept). A kept table must allow null on its phone FK.')
 on conflict (key) do nothing;
+
+-- descriptions only where none is written yet (an earlier run inserted the keys without one)
+update public.bot_config c set description = d.txt
+  from (values
+    ('phone.delete_grace_min',    'Minutes from "delete phone" until deletion starts (cooldown). Meanwhile the phone is deleting: the customer can export scenarios or cancel, and it still counts in the plan''s phones quota until its row is deleted.'),
+    ('phone.delete_max_attempts', 'Phone deletion: attempts per step (container / worker / data) before the deletion is marked failed (Orchestrator → מחיקות → retry).'),
+    ('phone.delete_retry_sec',    'Phone deletion: seconds before a failed step is tried again.'),
+    ('phone.delete_keep_tables',  'Phone deletion: comma list of extra tables never wiped (mailboxes is always kept). A kept table must allow null on its phone FK.')
+  ) as d(k, txt)
+ where c.key = d.k and coalesce(c.description, '') = '';
 
 -- mailboxes stay after the phone is deleted, so mailboxes.phone_id must allow null
 do $$
