@@ -14,7 +14,8 @@ foreach (var (secretFile, configKey) in new[]
     ("/run/secrets/resend_api_key",       "Orchestrator:ResendApiKey"),
     ("/run/secrets/hub_password",         "Orchestrator:HubPassword"),
     ("/run/secrets/cf_api_token",         "Mail:CfApiToken"),
-    ("/run/secrets/docs_github_token",    "Docs:Token")
+    ("/run/secrets/docs_github_token",    "Docs:Token"),
+    ("/run/secrets/agent_token",          "PhoneDelete:AgentToken")
 })
 {
     if (File.Exists(secretFile))
@@ -52,6 +53,18 @@ if (!canaryOnly)
 // Orchestrator__RentSweepEnabled=false turns it off.
 if (!canaryOnly)
     builder.Services.AddHostedService<RentSweeper>();
+
+// ── phone deletion (sql/40_phone_delete.sql) ─────────────────────────
+// Job 1: after the grace window → Manager POST /api/phones/{id}/destroy (container),
+// then rpc_phone_delete_run_data (data) once the provisioner removed the worker (job 2).
+// Full instance only (needs the Managers on :5000); SKIP LOCKED + lease in the RPCs make
+// a second runner harmless. State + options always: /deletions.html reads them.
+// PhoneDelete__Enabled=false turns it off. PhoneDelete__AgentToken = Manager AGENT_TOKEN.
+builder.Services.Configure<PhoneDeleteOptions>(builder.Configuration.GetSection("PhoneDelete"));
+builder.Services.AddSingleton<PhoneDeleteState>();
+builder.Services.AddHttpClient(PhoneDeletionSweeper.HttpClientName);
+if (!canaryOnly)
+    builder.Services.AddHostedService<PhoneDeletionSweeper>();
 
 // ── canary ───────────────────────────────────────────────────────────
 // v2: Cloud API prober + CHECK template + ACK. No Redis, no Worker.
