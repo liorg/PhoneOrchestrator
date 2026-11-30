@@ -258,6 +258,9 @@ declare
     t      record;
     pass   int;
 begin
+    -- deleting the phone's contacts must not send "bot slot released" (41_bot_release_notify.sql)
+    perform set_config('app.phone_delete_wipe', '1', true);
+
     for pass in 1..2 loop
         for t in
             select c.oid::regclass as tbl
@@ -299,7 +302,99 @@ begin
     update public.phones set status = 'deleted' where id = p_phone_id;
     counts := public._pd_merge(counts,
         public._pd_delete('public.phones'::regclass, 'id', ids, 0, array[]::regclass[], skip));
+
+    perform set_config('app.phone_delete_wipe', '', true);
     return counts;
+end $$;
+
+-- ── notifications (English) ─────────────────────────────────────────────────
+-- The plan of a user: user_plans, else bot_config plans.default_plan, else free (as rpc_plan_usage).
+create or replace function public._user_plan(p_user_id uuid)
+returns public.plans language plpgsql stable as $$
+declare
+    v public.plans%rowtype;
+begin
+    select p.* into v from public.user_plans u join public.plans p on p.id = u.plan_id where u.user_id = p_user_id;
+    if not found then
+        select * into v from public.plans
+         where id = coalesce((select trim(both '"' from value::text) from public.bot_config
+                               where key = 'plans.default_plan' limit 1), 'free');
+        if not found then
+            select * into v from public.plans where id = 'free';
+        end if;
+    end if;
+    return v;
+end $$;
+
+-- One row in notifications (bell + NotificationMailer). Never raises: a notification must not
+-- roll back the work that triggered it.
+create or replace function public._notify_user(
+    p_user_id uuid, p_phone_id uuid, p_title text, p_message text,
+    p_level text, p_source text, p_extra jsonb default null)
+returns void language plpgsql as $$
+begin
+    insert into public.notifications
+        (id, user_id, phone_id, title, message, log_level, is_read, is_send, source, extra,
+         created_at, updated_at, email_attempts)
+    values
+        (gen_random_uuid(), p_user_id, p_phone_id, p_title, p_message, p_level, false, false, p_source, p_extra,
+         now(), now(), 0);
+exception when others then
+    raise warning '_notify_user(%, %) failed: %', p_user_id, p_source, sqlerrm;
+end $$;
+
+-- After the phone row is gone: how many personal phones the plan still allows.
+drop function if exists public._phone_delete_notify(uuid, text);
+-- p_bots_active / p_bots_cooling: the phone's bot slots, counted just before the wipe
+create or replace function public._phone_delete_notify(
+    p_user_id uuid, p_number text, p_bots_active int default 0, p_bots_cooling int default 0)
+returns void language plpgsql as $$
+declare
+    v_plan     public.plans%rowtype := public._user_plan(p_user_id);
+    v_used     int;
+    v_deleting int;
+    v_free     int;
+    v_usage    text;
+    v_bots     text;
+begin
+    select count(*), count(*) filter (where status = 'deleting')
+      into v_used, v_deleting
+      from public.phones where user_id = p_user_id and sim_id is null;
+
+    if v_plan.phones is null then
+        v_usage := format('Personal phones on your plan: %s in use (no limit).', v_used);
+    else
+        v_free  := greatest(0, v_plan.phones - v_used);
+        v_usage := format('Personal phones on your plan: %s of %s in use, %s free.', v_used, v_plan.phones, v_free);
+    end if;
+    if v_deleting > 0 then
+        v_usage := v_usage || format(' %s more %s still being deleted and will free up when done.',
+                                     v_deleting, case when v_deleting = 1 then 'is' else 'are' end);
+    end if;
+
+    -- bots are a per-phone limit: the phone's slots (active + cooling) go with it
+    v_bots := case
+        when coalesce(p_bots_active, 0) + coalesce(p_bots_cooling, 0) = 0 then ''
+        else format(' Its bot slots were released with it (%s active, %s cooling down).',
+                    coalesce(p_bots_active, 0), coalesce(p_bots_cooling, 0))
+    end;
+    if v_plan.bots is not null then
+        v_bots := v_bots || format(' Every personal phone on your plan has %s bot %s.',
+                                   v_plan.bots, case when v_plan.bots = 1 then 'slot' else 'slots' end);
+    end if;
+
+    perform public._notify_user(
+        p_user_id, null,
+        'Phone deleted',
+        format('Phone %s was deleted with its contacts, chats and scenarios. Its mail address is kept.%s %s',
+               case when p_number ~ '^\+?[0-9]+$' then '+' || ltrim(p_number, '+') else coalesce(p_number, '') end,
+               v_bots, v_usage),
+        'info', 'phone_delete',
+        jsonb_build_object('number', p_number, 'plan', v_plan.id, 'limit', v_plan.phones,
+                           'used', v_used, 'free', v_free, 'deleting', v_deleting,
+                           'bots_released_active', coalesce(p_bots_active, 0),
+                           'bots_released_cooling', coalesce(p_bots_cooling, 0),
+                           'bots_per_phone', v_plan.bots));
 end $$;
 
 -- pending rows whose grace window is over → running
@@ -550,6 +645,8 @@ returns jsonb language plpgsql as $$
 declare
     r       record;
     counts  jsonb;
+    b_act   int;
+    b_cool  int;
     done    jsonb := '[]'::jsonb;
     failed  jsonb := '[]'::jsonb;
     max_att int := public._pd_cfg('phone.delete_max_attempts', '10')::int;
@@ -558,7 +655,7 @@ begin
     perform public._pd_promote();
 
     for r in
-        select id, phone_id, number, data_attempts
+        select id, phone_id, user_id, number, data_attempts
           from public.phone_deletion
          where status = 'running'
            and container_status in ('done', 'skipped')
@@ -574,6 +671,13 @@ begin
          where id = r.id;
 
         begin
+            -- the phone's bot slots, for the notification (counted before the wipe removes them)
+            select count(*) into b_act from public.contacts where phone_id = r.phone_id and tag = 'active';
+            select count(*) into b_cool from public.contact_releases
+             where phone_id = r.phone_id
+               and released_at > now() - make_interval(secs =>
+                     coalesce(public._pd_cfg('plans.bot_cooldown_hours', '24')::numeric, 24) * 3600);
+
             counts := public._phone_delete_wipe(r.phone_id);
 
             update public.phone_deletion
@@ -582,6 +686,13 @@ begin
                    result = result || jsonb_build_object('data', counts), updated_at = now()
              where id = r.id;
             done := done || jsonb_build_object('id', r.id, 'phone_id', r.phone_id, 'number', r.number, 'rows', counts);
+
+            -- "Phone deleted" + remaining personal phones in the plan (never fails the deletion)
+            begin
+                perform public._phone_delete_notify(r.user_id, r.number, b_act, b_cool);
+            exception when others then
+                raise warning 'phone delete notify failed (%): %', r.phone_id, sqlerrm;
+            end;
         exception when others then
             update public.phone_deletion
                set data_status = case when r.data_attempts + 1 >= max_att then 'failed' else 'retry' end,
@@ -702,7 +813,8 @@ begin
         'rpc_phone_delete_claim_container(int,int)', 'rpc_phone_delete_claim_worker(int,int)',
         'rpc_phone_delete_step(uuid,text,boolean,text,jsonb,boolean)', 'rpc_phone_delete_run_data(int)',
         'rpc_admin_phone_deletions(text,text,int,int)', 'rpc_admin_phone_delete_retry(uuid)',
-        'rpc_admin_phone_delete_now(uuid)', '_phone_delete_wipe(uuid)']
+        'rpc_admin_phone_delete_now(uuid)', '_phone_delete_wipe(uuid)',
+        '_phone_delete_notify(uuid,text,int,int)', '_notify_user(uuid,uuid,text,text,text,text,jsonb)']
     loop
         execute format('revoke execute on function public.%s from public', f);
         if exists (select 1 from pg_roles where rolname = 'anon') then
